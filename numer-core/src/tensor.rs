@@ -4,16 +4,17 @@ use std::{
     ops::{Index, IndexMut},
 };
 
-/// Marker trait for memory layouts
+/// Type-level marker for a physical memory layout.
 pub trait MemoryLayout: Send + Sync + 'static {
     fn calc_stride(shape: &[usize]) -> Vec<usize>;
     fn calc_contiguous_index(shape: &[usize], index: &[usize]) -> usize;
     fn contiguous_linear_index_to_nd(linear_idx: usize, shape: &[usize]) -> Vec<usize>;
 }
 
-/// Typestate for C-style contiguous memory
-#[derive(Debug, Clone, Copy)]
+/// C-style contiguous memory, where the last dimension has stride 1.
+#[derive(Debug, Clone, Copy, Default)]
 pub struct RowMajor;
+
 impl MemoryLayout for RowMajor {
     fn calc_stride(shape: &[usize]) -> Vec<usize> {
         let mut strides = vec![0; shape.len()];
@@ -29,6 +30,7 @@ impl MemoryLayout for RowMajor {
 
     fn calc_contiguous_index(shape: &[usize], index: &[usize]) -> usize {
         assert_index_in_bounds(shape, index);
+
         let mut flat_idx = 0;
         for (&idx, &dim) in index.iter().zip(shape.iter()) {
             flat_idx = flat_idx * dim + idx;
@@ -46,13 +48,15 @@ impl MemoryLayout for RowMajor {
     }
 }
 
-/// Typestate for Fortran-style contiguous memory
-#[derive(Debug, Clone, Copy)]
+/// Fortran-style contiguous memory, where the first dimension has stride 1.
+#[derive(Debug, Clone, Copy, Default)]
 pub struct ColMajor;
+
 impl MemoryLayout for ColMajor {
     fn calc_stride(shape: &[usize]) -> Vec<usize> {
         let mut strides = vec![0; shape.len()];
         let mut current_stride = 1;
+
         for i in 0..shape.len() {
             strides[i] = current_stride;
             current_stride *= shape[i];
@@ -63,6 +67,7 @@ impl MemoryLayout for ColMajor {
 
     fn calc_contiguous_index(shape: &[usize], index: &[usize]) -> usize {
         assert_index_in_bounds(shape, index);
+
         let mut flat_idx = 0;
         let mut stride = 1;
         for (&idx, &dim) in index.iter().zip(shape.iter()) {
@@ -89,6 +94,7 @@ impl MemoryLayout for ColMajor {
 pub trait NdArray {
     type Dtype: Send + Sync;
     type Layout: MemoryLayout;
+
     /// Returns a reference to the underlying data buffer.
     fn buffer(&self) -> &Buffer<Self::Dtype>;
 
@@ -108,10 +114,10 @@ pub trait NdArray {
 
 /// A contiguous, multi-dimensional array.
 ///
-/// `Tensor` has no stride or offset metadata: its physical layout is guaranteed
-/// to match its logical shape and store order.
+/// `Tensor` has no stride or offset metadata: its type-level memory layout and
+/// shape are enough to calculate every physical offset.
 #[derive(Debug)]
-pub struct Tensor<T: Send + Sync, L: MemoryLayout> {
+pub struct Tensor<T: Send + Sync, L: MemoryLayout = RowMajor> {
     /// The underlying data buffer storing the tensor's elements.
     pub(crate) buffer: Buffer<T>,
     /// The sizes of each dimension in the tensor.
@@ -131,10 +137,10 @@ impl<T: Send + Sync, L: MemoryLayout> Clone for Tensor<T, L> {
 
 /// A strided view into a tensor buffer.
 ///
-/// `View` can represent slices and other layouts that do not guarantee
-/// contiguous physical storage.
+/// `View` can represent slices and other metadata transformations that do not
+/// guarantee contiguous physical storage.
 #[derive(Debug)]
-pub struct View<T: Send + Sync, L: MemoryLayout> {
+pub struct View<T: Send + Sync, L: MemoryLayout = RowMajor> {
     /// The underlying data buffer storing the viewed elements.
     pub(crate) buffer: Buffer<T>,
     /// The logical sizes of each viewed dimension.
@@ -143,7 +149,6 @@ pub struct View<T: Send + Sync, L: MemoryLayout> {
     pub(crate) stride: Vec<usize>,
     /// The starting index in the buffer where the view begins.
     pub(crate) offset: usize,
-    /// Marker for the memory layout
     pub(crate) _layout: PhantomData<L>,
 }
 
@@ -257,7 +262,10 @@ fn broadcast_shape_and_stride(
     (target_shape.to_vec(), broadcast_stride)
 }
 
-impl<T: Send + Sync> NdArray<T> for Tensor<T> {
+impl<T: Send + Sync, L: MemoryLayout> NdArray for Tensor<T, L> {
+    type Dtype = T;
+    type Layout = L;
+
     fn buffer(&self) -> &Buffer<T> {
         &self.buffer
     }
@@ -265,28 +273,24 @@ impl<T: Send + Sync> NdArray<T> for Tensor<T> {
     fn shape(&self) -> &[usize] {
         &self.shape
     }
-
-    fn order(&self) -> &LayoutOrder {
-        &self.order
-    }
 }
 
-impl<T: Send + Sync> Tensor<T> {
-    /// Creates a new `Tensor` with the specified shape, order, and optional data.
+impl<T: Send + Sync, L: MemoryLayout> Tensor<T, L> {
+    /// Creates a new contiguous tensor for an explicit layout type.
     ///
-    /// `Tensor` is always contiguous. If data is provided, its length must match
-    /// the logical size implied by `shape`.
-    pub fn new(shape: &[usize], order: Option<LayoutOrder>, data: Option<Vec<T>>) -> Self
+    /// `Tensor` is always contiguous. If data is provided, its length must
+    /// match the logical size implied by `shape`.
+    pub fn new_with_layout(shape: &[usize], data: Option<Vec<T>>) -> Self
     where
         T: Default + Clone,
     {
         let size = logical_size(shape);
         let raw_vec = data.unwrap_or_else(|| vec![T::default(); size]);
-        Self::from_vec(shape, order, raw_vec)
+        Self::from_vec_with_layout(shape, raw_vec)
     }
 
-    /// Creates a contiguous tensor from existing data.
-    pub fn from_vec(shape: &[usize], order: Option<LayoutOrder>, data: Vec<T>) -> Self {
+    /// Creates a contiguous tensor from existing data for an explicit layout type.
+    pub fn from_vec_with_layout(shape: &[usize], data: Vec<T>) -> Self {
         let size = logical_size(shape);
         assert_eq!(
             data.len(),
@@ -296,49 +300,44 @@ impl<T: Send + Sync> Tensor<T> {
             size
         );
 
-        Tensor {
+        Self {
             buffer: Buffer::new(data),
             shape: shape.to_vec(),
-            order: order.unwrap_or(LayoutOrder::RowMajor),
+            _layout: PhantomData,
         }
     }
 
-    /// Calculates the contiguous strides for a shape and store order.
+    /// Calculates the contiguous strides for this tensor's layout.
     #[inline]
-    pub fn calc_stride(shape: &[usize], order: &LayoutOrder) -> Vec<usize> {
-        calc_stride(shape, order)
+    pub fn calc_stride(shape: &[usize]) -> Vec<usize> {
+        L::calc_stride(shape)
     }
 
     /// Backward-compatible alias used by the internal tests.
     #[inline]
-    fn _calc_stride(shape: &[usize], order: &LayoutOrder) -> Vec<usize> {
-        calc_stride(shape, order)
+    fn _calc_stride(shape: &[usize]) -> Vec<usize> {
+        L::calc_stride(shape)
     }
 
     /// Calculates the 1D physical offset from an N-dimensional logical index.
     #[inline]
     fn calc_index(&self, index: &[usize]) -> usize {
-        calc_contiguous_index(&self.shape, &self.order, index)
+        L::calc_contiguous_index(&self.shape, index)
     }
 
     /// Returns a reference to the underlying data buffer.
     pub fn buffer(&self) -> &Buffer<T> {
-        <Self as NdArray<T>>::buffer(self)
+        <Self as NdArray>::buffer(self)
     }
 
     /// Returns the sizes of each dimension.
     pub fn shape(&self) -> &[usize] {
-        <Self as NdArray<T>>::shape(self)
-    }
-
-    /// Returns the memory layout order.
-    pub fn order(&self) -> &LayoutOrder {
-        <Self as NdArray<T>>::order(self)
+        <Self as NdArray>::shape(self)
     }
 
     /// Returns the logical contiguous strides for this tensor.
     pub fn stride(&self) -> Vec<usize> {
-        calc_stride(&self.shape, &self.order)
+        L::calc_stride(&self.shape)
     }
 
     /// Returns the physical offset. Contiguous tensors always start at zero.
@@ -357,25 +356,25 @@ impl<T: Send + Sync> Tensor<T> {
     }
 
     /// Creates a zero-cost strided view of this contiguous tensor.
-    pub fn as_view(&self) -> View<T> {
+    pub fn as_view(&self) -> View<T, L> {
         View {
             buffer: self.buffer.clone(),
             shape: self.shape.clone(),
-            stride: calc_stride(&self.shape, &self.order),
+            stride: L::calc_stride(&self.shape),
             offset: 0,
-            order: self.order,
+            _layout: PhantomData,
         }
     }
 
     /// Consumes this tensor and returns its strided view representation.
-    pub fn into_view(self) -> View<T> {
-        let stride = calc_stride(&self.shape, &self.order);
+    pub fn into_view(self) -> View<T, L> {
+        let stride = L::calc_stride(&self.shape);
         View {
             buffer: self.buffer,
             shape: self.shape,
             stride,
             offset: 0,
-            order: self.order,
+            _layout: PhantomData,
         }
     }
 
@@ -390,7 +389,7 @@ impl<T: Send + Sync> Tensor<T> {
     /// ```
     /// use numer_core::tensor::Tensor;
     ///
-    /// let tensor = Tensor::from_vec(&[2, 3], None, vec![0, 1, 2, 3, 4, 5]);
+    /// let tensor = Tensor::from_vec(&[2, 3], vec![0, 1, 2, 3, 4, 5]);
     /// let permuted = tensor.permute(&[1, 0]);
     ///
     /// assert!(permuted.is_contiguous());
@@ -399,15 +398,15 @@ impl<T: Send + Sync> Tensor<T> {
     pub fn permute(&self, axes: &[usize]) -> Self {
         assert_valid_permutation(axes, self.shape.len());
 
-        Tensor {
+        Self {
             buffer: self.buffer.clone(),
             shape: axes.iter().map(|&axis| self.shape[axis]).collect(),
-            order: self.order,
+            _layout: PhantomData,
         }
     }
 
     /// Slices a specific dimension, returning a strided view.
-    pub fn slice_dim(&self, dim: usize, start: usize, end: usize) -> View<T> {
+    pub fn slice_dim(&self, dim: usize, start: usize, end: usize) -> View<T, L> {
         self.as_view().slice_dim(dim, start, end)
     }
 
@@ -423,21 +422,17 @@ impl<T: Send + Sync> Tensor<T> {
     /// unavailable until the view is explicitly compacted with
     /// [`View::into_tensor`].
     ///
-    /// Rust cannot warn only for the "simple shape permutation" case because
-    /// `axes` is a runtime value. Marking this method as deprecated would warn
-    /// on every valid reshape call too, so the distinction is documented here.
-    ///
     /// ```
     /// use numer_core::tensor::Tensor;
     ///
-    /// let tensor = Tensor::from_vec(&[2, 3], None, vec![0, 1, 2, 3, 4, 5]);
+    /// let tensor = Tensor::from_vec(&[2, 3], vec![0, 1, 2, 3, 4, 5]);
     /// let view = tensor.reshape(&[1, 0]);
     ///
     /// assert!(!view.is_contiguous());
     /// assert_eq!(view.shape(), &[3, 2]);
     /// assert_eq!(view.stride(), &[1, 3]);
     /// ```
-    pub fn reshape(&self, axes: &[usize]) -> View<T> {
+    pub fn reshape(&self, axes: &[usize]) -> View<T, L> {
         self.as_view().reshape(axes)
     }
 
@@ -445,12 +440,42 @@ impl<T: Send + Sync> Tensor<T> {
     ///
     /// Expanded dimensions use stride `0`, so all logical elements along that
     /// dimension refer to the same physical element.
-    pub fn broadcast_to(&self, target_shape: &[usize]) -> View<T> {
+    pub fn broadcast_to(&self, target_shape: &[usize]) -> View<T, L> {
         self.as_view().broadcast_to(target_shape)
     }
 }
 
-impl<T: Send + Sync> Index<&[usize]> for Tensor<T> {
+impl<T: Send + Sync> Tensor<T, RowMajor> {
+    /// Creates a new row-major contiguous tensor with the specified shape and
+    /// optional data.
+    pub fn new(shape: &[usize], data: Option<Vec<T>>) -> Self
+    where
+        T: Default + Clone,
+    {
+        Self::new_with_layout(shape, data)
+    }
+
+    /// Creates a row-major contiguous tensor from existing data.
+    pub fn from_vec(shape: &[usize], data: Vec<T>) -> Self {
+        Self::from_vec_with_layout(shape, data)
+    }
+
+    /// Creates a column-major tensor while keeping `Tensor::new` row-major by
+    /// default for common call sites.
+    pub fn new_col_major(shape: &[usize], data: Option<Vec<T>>) -> Tensor<T, ColMajor>
+    where
+        T: Default + Clone,
+    {
+        Tensor::<T, ColMajor>::new_with_layout(shape, data)
+    }
+
+    /// Creates a column-major tensor from existing data.
+    pub fn from_vec_col_major(shape: &[usize], data: Vec<T>) -> Tensor<T, ColMajor> {
+        Tensor::<T, ColMajor>::from_vec_with_layout(shape, data)
+    }
+}
+
+impl<T: Send + Sync, L: MemoryLayout> Index<&[usize]> for Tensor<T, L> {
     type Output = T;
 
     fn index(&self, index: &[usize]) -> &Self::Output {
@@ -459,14 +484,17 @@ impl<T: Send + Sync> Index<&[usize]> for Tensor<T> {
     }
 }
 
-impl<T: Send + Sync + Clone> IndexMut<&[usize]> for Tensor<T> {
+impl<T: Send + Sync + Clone, L: MemoryLayout> IndexMut<&[usize]> for Tensor<T, L> {
     fn index_mut(&mut self, index: &[usize]) -> &mut Self::Output {
         let flat_idx = self.calc_index(index);
         &mut self.buffer.as_mut_slice()[flat_idx]
     }
 }
 
-impl<T: Send + Sync> NdArray<T> for View<T> {
+impl<T: Send + Sync, L: MemoryLayout> NdArray for View<T, L> {
+    type Dtype = T;
+    type Layout = L;
+
     fn buffer(&self) -> &Buffer<T> {
         &self.buffer
     }
@@ -476,11 +504,11 @@ impl<T: Send + Sync> NdArray<T> for View<T> {
     }
 }
 
-impl<T: Send + Sync> View<T> {
-    /// Calculates the contiguous strides for a shape and store order.
+impl<T: Send + Sync, L: MemoryLayout> View<T, L> {
+    /// Calculates the contiguous strides for this view's layout.
     #[inline]
-    pub fn calc_stride(shape: &[usize], order: &LayoutOrder) -> Vec<usize> {
-        calc_stride(shape, order)
+    pub fn calc_stride(shape: &[usize]) -> Vec<usize> {
+        L::calc_stride(shape)
     }
 
     /// Calculates the 1D physical offset from an N-dimensional logical index.
@@ -490,13 +518,13 @@ impl<T: Send + Sync> View<T> {
     }
 
     /// Returns a reference to the underlying data buffer.
-    pub fn buffer(&self) -> &Buffer<<View<T> as NdArray>::Dtype> {
-        NdArray::buffer(self)
+    pub fn buffer(&self) -> &Buffer<T> {
+        <Self as NdArray>::buffer(self)
     }
 
     /// Returns the sizes of each dimension.
     pub fn shape(&self) -> &[usize] {
-        <Self as NdArray<T>>::shape(self)
+        <Self as NdArray>::shape(self)
     }
 
     /// Returns the step size (in elements) needed to traverse each dimension.
@@ -513,34 +541,12 @@ impl<T: Send + Sync> View<T> {
     ///
     /// This is a runtime property of `View`, not a type-level guarantee.
     pub fn is_contiguous(&self) -> bool {
-        let mut expected_stride = 1;
+        let expected_stride = L::calc_stride(&self.shape);
 
-        match self.order {
-            LayoutOrder::RowMajor => {
-                for i in (0..self.shape.len()).rev() {
-                    if self.shape[i] == 1 {
-                        continue;
-                    }
-                    if self.stride[i] != expected_stride {
-                        return false;
-                    }
-                    expected_stride *= self.shape[i];
-                }
-            }
-            LayoutOrder::ColumnMajor => {
-                for i in 0..self.shape.len() {
-                    if self.shape[i] == 1 {
-                        continue;
-                    }
-                    if self.stride[i] != expected_stride {
-                        return false;
-                    }
-                    expected_stride *= self.shape[i];
-                }
-            }
-        }
-
-        true
+        self.shape
+            .iter()
+            .zip(self.stride.iter().zip(expected_stride.iter()))
+            .all(|(&dim, (&actual, &expected))| dim == 1 || actual == expected)
     }
 
     /// Slices a specific dimension, returning a new strided view.
@@ -551,12 +557,12 @@ impl<T: Send + Sync> View<T> {
         let mut new_shape = self.shape.clone();
         new_shape[dim] = end - start;
 
-        View {
+        Self {
             buffer: self.buffer.clone(),
             shape: new_shape,
             stride: self.stride.clone(),
             offset: self.offset + (start * self.stride[dim]),
-            order: self.order,
+            _layout: PhantomData,
         }
     }
 
@@ -578,12 +584,12 @@ impl<T: Send + Sync> View<T> {
         let shape = axes.iter().map(|&axis| self.shape[axis]).collect();
         let stride = axes.iter().map(|&axis| self.stride[axis]).collect();
 
-        View {
+        Self {
             buffer: self.buffer.clone(),
             shape,
             stride,
             offset: self.offset,
-            order: self.order,
+            _layout: PhantomData,
         }
     }
 
@@ -594,29 +600,30 @@ impl<T: Send + Sync> View<T> {
     pub fn broadcast_to(&self, target_shape: &[usize]) -> Self {
         let (shape, stride) = broadcast_shape_and_stride(&self.shape, &self.stride, target_shape);
 
-        View {
+        Self {
             buffer: self.buffer.clone(),
             shape,
             stride,
             offset: self.offset,
+            _layout: PhantomData,
         }
     }
 }
 
 impl<T: Send + Sync + Clone, L: MemoryLayout> View<T, L> {
     /// Forces allocation and compacts this strided view into a contiguous tensor.
-    pub fn into_tensor(&self) -> Tensor<T> {
+    pub fn into_tensor(&self) -> Tensor<T, L> {
         let size = logical_size(&self.shape);
         let mut new_data = Vec::with_capacity(size);
         let slice = self.buffer.as_slice();
 
         for linear_idx in 0..size {
-            let idx = contiguous_linear_index_to_nd(linear_idx, &self.shape, &self.order);
+            let idx = L::contiguous_linear_index_to_nd(linear_idx, &self.shape);
             let flat_idx = self.calc_index(&idx);
             new_data.push(slice[flat_idx].clone());
         }
 
-        Tensor::from_vec(&self.shape, Some(self.order), new_data)
+        Tensor::<T, L>::from_vec_with_layout(&self.shape, new_data)
     }
 
     /// Alias for `into_tensor` for callers that prefer standard borrowing names.
@@ -648,46 +655,41 @@ mod tests {
     #[test]
     fn test_calc_stride_row_major() {
         let shape = vec![2, 3, 4];
-        let order = LayoutOrder::RowMajor;
-        let strides = Tensor::<f32>::_calc_stride(&shape, &order);
+        let strides = Tensor::<f32>::_calc_stride(&shape);
         assert_eq!(strides, vec![12, 4, 1]);
     }
 
     #[test]
     fn test_calc_stride_column_major() {
         let shape = vec![2, 3, 4];
-        let order = LayoutOrder::ColumnMajor;
-        let strides = Tensor::<f32>::_calc_stride(&shape, &order);
+        let strides = Tensor::<f32, ColMajor>::_calc_stride(&shape);
         assert_eq!(strides, vec![1, 2, 6]);
     }
 
     #[test]
     fn test_calc_stride_empty_shape() {
         let shape = vec![];
-        let order = LayoutOrder::RowMajor;
-        let strides = Tensor::<f32>::_calc_stride(&shape, &order);
+        let strides = Tensor::<f32>::_calc_stride(&shape);
         assert_eq!(strides, vec![]);
     }
 
     #[test]
     fn test_calc_stride_1d() {
         let shape = vec![10];
-        let order = LayoutOrder::RowMajor;
-        let strides = Tensor::<f32>::_calc_stride(&shape, &order);
+        let strides = Tensor::<f32>::_calc_stride(&shape);
         assert_eq!(strides, vec![1]);
     }
 
     #[test]
     fn test_calc_stride_with_zeros() {
         let shape = vec![2, 0, 4];
-        let order = LayoutOrder::RowMajor;
-        let strides = Tensor::<f32>::_calc_stride(&shape, &order);
+        let strides = Tensor::<f32>::_calc_stride(&shape);
         assert_eq!(strides, vec![0, 4, 1]);
     }
 
     #[test]
     fn tensor_is_contiguous_by_construction() {
-        let tensor = Tensor::<i32>::new(&[2, 3], None, Some(vec![0, 1, 2, 3, 4, 5]));
+        let tensor = Tensor::<i32>::new(&[2, 3], Some(vec![0, 1, 2, 3, 4, 5]));
 
         assert!(tensor.is_contiguous());
         assert_eq!(tensor.offset(), 0);
@@ -696,8 +698,33 @@ mod tests {
     }
 
     #[test]
+    fn row_major_is_the_default_layout() {
+        let tensor = Tensor::from_vec(&[2, 3], vec![0, 1, 2, 3, 4, 5]);
+
+        assert_eq!(tensor.stride(), vec![3, 1]);
+        assert_eq!(tensor[&[1, 2]], 5);
+    }
+
+    #[test]
+    fn column_major_layout_is_type_level() {
+        let tensor = Tensor::<i32, ColMajor>::from_vec_with_layout(&[2, 3], vec![0, 1, 2, 3, 4, 5]);
+
+        assert_eq!(tensor.stride(), vec![1, 2]);
+        assert_eq!(tensor[&[1, 2]], 5);
+        assert_eq!(tensor[&[0, 1]], 2);
+    }
+
+    #[test]
+    fn column_major_helper_keeps_default_constructor_ergonomic() {
+        let tensor = Tensor::from_vec_col_major(&[2, 3], vec![0, 1, 2, 3, 4, 5]);
+
+        assert_eq!(tensor.stride(), vec![1, 2]);
+        assert_eq!(tensor[&[1, 2]], 5);
+    }
+
+    #[test]
     fn tensor_permute_preserves_tensor_typestate() {
-        let tensor = Tensor::<i32>::new(&[2, 3], None, Some(vec![0, 1, 2, 3, 4, 5]));
+        let tensor = Tensor::<i32>::new(&[2, 3], Some(vec![0, 1, 2, 3, 4, 5]));
         let permuted = tensor.permute(&[1, 0]);
 
         assert_eq!(permuted.shape(), &[3, 2]);
@@ -708,7 +735,7 @@ mod tests {
 
     #[test]
     fn tensor_slice_returns_strided_view() {
-        let tensor = Tensor::<i32>::new(&[2, 3], None, Some(vec![0, 1, 2, 3, 4, 5]));
+        let tensor = Tensor::<i32>::new(&[2, 3], Some(vec![0, 1, 2, 3, 4, 5]));
         let view = tensor.slice_dim(1, 1, 3);
 
         assert_eq!(view.shape(), &[2, 2]);
@@ -721,7 +748,7 @@ mod tests {
 
     #[test]
     fn tensor_reshape_returns_strided_view() {
-        let tensor = Tensor::<i32>::new(&[2, 3], None, Some(vec![0, 1, 2, 3, 4, 5]));
+        let tensor = Tensor::<i32>::new(&[2, 3], Some(vec![0, 1, 2, 3, 4, 5]));
         let view = tensor.reshape(&[1, 0]);
 
         assert_eq!(view.shape(), &[3, 2]);
@@ -734,7 +761,7 @@ mod tests {
 
     #[test]
     fn tensor_broadcast_returns_zero_stride_view() {
-        let tensor = Tensor::<i32>::new(&[3], None, Some(vec![10, 20, 30]));
+        let tensor = Tensor::<i32>::new(&[3], Some(vec![10, 20, 30]));
         let view = tensor.broadcast_to(&[2, 3]);
 
         assert_eq!(view.shape(), &[2, 3]);
@@ -748,7 +775,7 @@ mod tests {
 
     #[test]
     fn reshaped_view_can_be_broadcast() {
-        let tensor = Tensor::<i32>::new(&[2, 1, 3], None, Some(vec![0, 1, 2, 3, 4, 5]));
+        let tensor = Tensor::<i32>::new(&[2, 1, 3], Some(vec![0, 1, 2, 3, 4, 5]));
         let view = tensor.reshape(&[1, 0, 2]).broadcast_to(&[4, 2, 3]);
 
         assert_eq!(view.shape(), &[4, 2, 3]);
@@ -760,7 +787,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "Permutation axis 0 appears more than once")]
     fn permute_rejects_duplicate_axes() {
-        let tensor = Tensor::<i32>::new(&[2, 3], None, Some(vec![0, 1, 2, 3, 4, 5]));
+        let tensor = Tensor::<i32>::new(&[2, 3], Some(vec![0, 1, 2, 3, 4, 5]));
 
         let _ = tensor.permute(&[0, 0]);
     }
@@ -768,14 +795,14 @@ mod tests {
     #[test]
     #[should_panic(expected = "Cannot broadcast dimension 1 from size 3 to size 4")]
     fn broadcast_rejects_incompatible_shapes() {
-        let tensor = Tensor::<i32>::new(&[2, 3], None, Some(vec![0, 1, 2, 3, 4, 5]));
+        let tensor = Tensor::<i32>::new(&[2, 3], Some(vec![0, 1, 2, 3, 4, 5]));
 
         let _ = tensor.broadcast_to(&[2, 4]);
     }
 
     #[test]
     fn view_into_tensor_compacts_strided_memory() {
-        let tensor = Tensor::<i32>::new(&[2, 3], None, Some(vec![0, 1, 2, 3, 4, 5]));
+        let tensor = Tensor::<i32>::new(&[2, 3], Some(vec![0, 1, 2, 3, 4, 5]));
         let view = tensor.slice_dim(1, 1, 3);
         let compact = view.into_tensor();
 
@@ -786,8 +813,19 @@ mod tests {
     }
 
     #[test]
+    fn view_into_tensor_preserves_layout_type() {
+        let tensor = Tensor::<i32, ColMajor>::from_vec_with_layout(&[2, 3], vec![0, 1, 2, 3, 4, 5]);
+        let view = tensor.slice_dim(1, 1, 3);
+        let compact = view.into_tensor();
+
+        assert_eq!(compact.stride(), vec![1, 2]);
+        assert_eq!(compact.buffer().as_slice(), &[2, 3, 4, 5]);
+        assert_eq!(compact[&[1, 1]], 5);
+    }
+
+    #[test]
     fn view_reshape_reorders_strides_without_compaction() {
-        let tensor = Tensor::<i32>::new(&[2, 3], None, Some(vec![0, 1, 2, 3, 4, 5]));
+        let tensor = Tensor::<i32>::new(&[2, 3], Some(vec![0, 1, 2, 3, 4, 5]));
         let view = tensor.as_view().reshape(&[1, 0]);
 
         assert_eq!(view.shape(), &[3, 2]);
@@ -797,7 +835,7 @@ mod tests {
 
     #[test]
     fn non_contiguous_view_can_reshape_axes() {
-        let tensor = Tensor::<i32>::new(&[2, 3], None, Some(vec![0, 1, 2, 3, 4, 5]));
+        let tensor = Tensor::<i32>::new(&[2, 3], Some(vec![0, 1, 2, 3, 4, 5]));
         let view = tensor.slice_dim(1, 1, 3);
         let reshaped = view.reshape(&[1, 0]);
 
